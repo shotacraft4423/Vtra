@@ -1532,10 +1532,19 @@ def transcribe(model, audio_f32, language=None, src_rate=None,
     if language:
         opts["language"] = language
 
+    # 自分の声/相手の声で同じモデルインスタンスを共有している場合、
+    # whisperのkv_cacheフックはモデル単位でグローバルなためスレッドセーフではなく、
+    # 2つのワーカースレッドが同時にtranscribe()すると KeyError 等で失敗する。
+    # ロード時に紐付けたロックで同一モデルへの呼び出しを直列化する。
+    lock = getattr(model, "_vtra_lock", None)
     try:
-        result = model.transcribe(audio_f32, **opts)
-    except RuntimeError as e:
-        write_log(f"Whisper RuntimeError: {e}")
+        if lock is not None:
+            with lock:
+                result = model.transcribe(audio_f32, **opts)
+        else:
+            result = model.transcribe(audio_f32, **opts)
+    except Exception as e:
+        write_log(f"Whisper transcribeエラー: {e}")
         return "", "?"
     text = result.get("text", "").strip()
     lang = result.get("language", "?")
@@ -2687,12 +2696,17 @@ class App:
                     self.compute_device_actual = "cpu"
                     self.use_fp16 = False
                     self.whisper_model = _whisper.load_model(name, device=device)
+                # transcribe()の kv_cache フック機構はモデルインスタンス単位で
+                # スレッドセーフではないため、同じモデルを使う呼び出し同士を
+                # 直列化するロックをモデルに紐付けておく。
+                self.whisper_model._vtra_lock = threading.Lock()
                 self.log(f"Whisper [{name}] loaded ✓ (mic, {device})", "ok")
 
             # 相手の声用モデル（軽量モデルを使用）
             if self.whisper_model_other is None:
                 if other_name == name:
-                    # 同じモデルなら共有してメモリ節約（LockはなくてもPyTorch推論は並列安全）
+                    # 同じモデルなら共有してメモリ節約。ロックも共有することで、
+                    # 自分の声/相手の声の同時デコードによる競合（KeyError等）を防ぐ。
                     self.whisper_model_other = self.whisper_model
                     self.log(f"Whisper [{other_name}] shared (loopback)", "ok")
                 else:
@@ -2702,6 +2716,7 @@ class App:
                     except Exception as e:
                         write_log(f"GPUロード失敗(loopback)、CPUにフォールバック: {e}")
                         self.whisper_model_other = _whisper.load_model(other_name, device="cpu")
+                    self.whisper_model_other._vtra_lock = threading.Lock()
                     self.log(f"Whisper [{other_name}] loaded ✓ (loopback, {device})", "ok")
 
             dev_tag = "GPU" if device == "cuda" else "CPU"
