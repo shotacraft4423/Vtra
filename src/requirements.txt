@@ -1,0 +1,10 @@
+openai-whisper
+sounddevice
+python-osc
+requests
+numpy
+torch
+scipy
+# pyaudiowpatch はオプション（WASAPIループバック用、Windows専用）
+# インストールできない場合はステレオミキサーモードで動作します
+# pyaudiowpatch
