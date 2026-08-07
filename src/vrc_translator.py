@@ -16,6 +16,15 @@ import time
 import collections
 from datetime import datetime
 
+# PyInstallerでconsole=False（ウィンドウ表示のみ）にビルドしたexeでは、
+# sys.stdout/sys.stderr がNoneになる。tqdm（Whisperのモデルダウンロード進捗表示等）
+# のようにNoneチェックせずwrite()するライブラリがそのままクラッシュしてしまうため、
+# 何もしないダミーの書き込み先で置き換えておく。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
 import tkinter as tk
 from tkinter import scrolledtext, ttk, messagebox, filedialog, colorchooser
 from tkinter import font as tkfont
