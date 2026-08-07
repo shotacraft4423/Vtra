@@ -5,6 +5,6 @@ requests
 numpy
 torch
 scipy
-# pyaudiowpatch はオプション（WASAPIループバック用、Windows専用）
-# インストールできない場合はステレオミキサーモードで動作します
-# pyaudiowpatch
+# WASAPIループバック録音用（Windows専用）。相手の声を確実にキャプチャするために必須。
+# インストールに失敗する環境ではステレオミキサーモードにフォールバックします。
+pyaudiowpatch
