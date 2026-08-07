@@ -117,8 +117,15 @@ class _PyAudioModule:
 pyaudio = _PyAudioModule()
 # ===== PyAudio互換レイヤー ここまで =====
 
+# PyInstallerで固めた場合、__file__は実行時に存在しないパス（アーカイブ内パス）に
+# なることがあるため、frozen時はexe自身の場所を設定/ログの保存先として使う。
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 # ===== エラーログ（バッファ付き・毎回open/closeしない）=====
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "error_log.txt")
+LOG_FILE = os.path.join(BASE_DIR, "error_log.txt")
 _log_lock = threading.Lock()
 _log_buf  = []
 _LOG_FLUSH_SIZE = 5  # この件数溜まったらまとめてwrite
@@ -150,7 +157,7 @@ def flush_log_final():
         _flush_log()
 
 # ===== 設定 =====
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
 
 DEFAULTS = {
     "deepl_api_key": "",
