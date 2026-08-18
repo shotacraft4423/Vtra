@@ -175,7 +175,11 @@ DEFAULTS = {
     "openai_api_key": "",
     "translate_engine": "deepl",   # "deepl" / "gemini" / "claude" / "openai"
     "whisper_model": "small",
-    "loopback_whisper_model": "small",  # 相手の声用（自分と同じかそれ以下推奨）
+    # 相手の声用は自分より軽いモデルを既定にする。同じモデル名にすると
+    # インスタンスを共有してメモリを節約する代わりに、自分の声/相手の声の
+    # デコード呼び出しが排他ロックで直列化され体感速度が悪化するため、
+    # 既定では意図的に別モデルにして両者が並列に動くようにしている。
+    "loopback_whisper_model": "base",
     "target_lang": "JA",
     "other_lang_from": "AUTO",
     "my_lang_from": "JA",
@@ -195,6 +199,9 @@ DEFAULTS = {
     "compute_device": "auto",       # "auto" / "cuda" / "cpu"  GPU処理設定
     "realtime_interval": 2.5,       # リアルタイム途中経過を送る間隔（秒）
     "realtime_enabled": True,       # 強制送信ではなく逐次リアルタイム翻訳を行うか
+    "cross_context_enabled": False, # 自分の声/相手の声を発話時刻でマージして
+                                     # 同じ会話の文脈として翻訳に使うか
+                                     # (AI翻訳エンジンのみ。トークン消費が増えるため既定OFF)
     "bg_image_path": None,          # ユーザー指定の背景装飾画像（未設定時はNone＝従来通りの見た目）
     "bg_image_opacity": 0.32,       # 背景画像の濃さ（0.05〜0.95）
     "box_tint_opacity": 0.42,       # 会話ボックス内の背景写真の濃さ（本物のピクセルをそのまま描画）
@@ -738,23 +745,49 @@ AI_LANG = {
 # 会話文脈バッファ（直近N件を保持して文脈付き翻訳に使う）
 _CTX_MAX = 6
 _ctx_lock = threading.Lock()
-_ctx_my    = []   # 自分の発話履歴 [(original, translated), ...]
-_ctx_other = []   # 相手の発話履歴 [(original, translated), ...]
+_ctx_my    = []   # 自分の発話履歴 [(timestamp, original, translated), ...]
+_ctx_other = []   # 相手の発話履歴 [(timestamp, original, translated), ...]
 
 def _add_ctx(buf, original, translated):
     with _ctx_lock:
-        buf.append((original, translated))
+        buf.append((time.time(), original, translated))
         if len(buf) > _CTX_MAX:
             buf.pop(0)
 
-def _build_system_prompt(target_lang_name, source_lang_name, ctx_buf):
+def _merged_context(own_buf, other_buf, own_tag, other_tag, cross_enabled,
+                     window_sec=90):
+    """own_buf(自分側の履歴)とother_buf(相手側の履歴)を時系列でマージする。
+
+    cross_enabled=Falseの場合は従来通りown_bufの直近4件のみ（トークン消費を
+    増やさない）。cross_enabled=Trueの場合は「相手の声」「自分の声」を
+    キャプチャした時刻をもとに、同じ会話の一部と思われる直近の発話同士を
+    時系列に並べてAIに渡すことで、代名詞や話題の繋がりを踏まえた
+    自然な翻訳ができるようにする（トークン消費は増える）。
+    """
+    with _ctx_lock:
+        items = [(ts, own_tag, o, tr) for (ts, o, tr) in own_buf]
+        if cross_enabled and other_buf:
+            items += [(ts, other_tag, o, tr) for (ts, o, tr) in other_buf]
+    items.sort(key=lambda it: it[0])
+    if not cross_enabled:
+        return items[-4:]
+    now = time.time()
+    items = [it for it in items if now - it[0] <= window_sec]
+    return items[-8:]
+
+def _build_system_prompt(target_lang_name, source_lang_name, ctx_items, cross_enabled=False):
     """VRChat口語に特化したシステムプロンプトを生成"""
     ctx_lines = ""
-    with _ctx_lock:
-        if ctx_buf:
+    if ctx_items:
+        if cross_enabled:
+            ctx_lines = "\n".join(
+                f"  [{i+1}] {tag}: {o} → {tr}"
+                for i, (_ts, tag, o, tr) in enumerate(ctx_items)
+            )
+        else:
             ctx_lines = "\n".join(
                 f"  [{i+1}] {o} → {tr}"
-                for i, (o, tr) in enumerate(ctx_buf[-4:])
+                for i, (_ts, _tag, o, tr) in enumerate(ctx_items)
             )
     ctx_section = f"""
 Direct conversation history (use for context, do NOT retranslate):
@@ -774,7 +807,7 @@ Translation rules:
 - Never add formality that wasn't in the original.
 - If the text is noise or unclear, return empty string."""
 
-def gemini_translate(text, target, source=None, api_key="", ctx_buf=None):
+def gemini_translate(text, target, source=None, api_key="", ctx_items=None, cross_enabled=False):
     if not api_key:
         write_log("Gemini: APIキー未設定")
         return "[APIキー未設定]"
@@ -784,7 +817,7 @@ def gemini_translate(text, target, source=None, api_key="", ctx_buf=None):
         return ""
     tgt_name = AI_LANG.get(target, target)
     src_name = AI_LANG.get(source or "AUTO", "auto-detect")
-    system = _build_system_prompt(tgt_name, src_name, ctx_buf or [])
+    system = _build_system_prompt(tgt_name, src_name, ctx_items or [], cross_enabled)
     combined = f"{system}\n\nTranslate this: {text}"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={api_key}"
     body = {
@@ -804,7 +837,7 @@ def gemini_translate(text, target, source=None, api_key="", ctx_buf=None):
         write_log(f"Gemini 接続エラー: {e}")
         return ""
 
-def claude_translate(text, target, source=None, api_key="", ctx_buf=None):
+def claude_translate(text, target, source=None, api_key="", ctx_items=None, cross_enabled=False):
     """Anthropic Claude APIで翻訳（高品質・自然な口語）"""
     if not api_key:
         write_log("Claude: APIキー未設定")
@@ -815,7 +848,7 @@ def claude_translate(text, target, source=None, api_key="", ctx_buf=None):
         return ""
     tgt_name = AI_LANG.get(target, target)
     src_name = AI_LANG.get(source or "AUTO", "auto-detect")
-    system = _build_system_prompt(tgt_name, src_name, ctx_buf or [])
+    system = _build_system_prompt(tgt_name, src_name, ctx_items or [], cross_enabled)
     headers = {
         "x-api-key": api_key,
         "anthropic-version": "2023-06-01",
@@ -841,7 +874,7 @@ def claude_translate(text, target, source=None, api_key="", ctx_buf=None):
         write_log(f"Claude 接続エラー: {e}")
         return ""
 
-def openai_translate(text, target, source=None, api_key="", ctx_buf=None):
+def openai_translate(text, target, source=None, api_key="", ctx_items=None, cross_enabled=False):
     """OpenAI GPT-4oで翻訳"""
     if not api_key:
         write_log("OpenAI: APIキー未設定")
@@ -852,7 +885,7 @@ def openai_translate(text, target, source=None, api_key="", ctx_buf=None):
         return ""
     tgt_name = AI_LANG.get(target, target)
     src_name = AI_LANG.get(source or "AUTO", "auto-detect")
-    system = _build_system_prompt(tgt_name, src_name, ctx_buf or [])
+    system = _build_system_prompt(tgt_name, src_name, ctx_items or [], cross_enabled)
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {
         "model": "gpt-4o-mini",   # 速度とコストのバランス
@@ -877,21 +910,34 @@ def openai_translate(text, target, source=None, api_key="", ctx_buf=None):
         write_log(f"OpenAI 接続エラー: {e}")
         return ""
 
-def translate(text, target, source=None, cfg=None, ctx_buf=None):
-    """設定に応じた翻訳エンジンで翻訳する統合関数"""
+def translate(text, target, source=None, cfg=None,
+              own_ctx_buf=None, other_ctx_buf=None, own_tag="", other_tag=""):
+    """設定に応じた翻訳エンジンで翻訳する統合関数。
+
+    own_ctx_buf/other_ctx_bufは自分の声・相手の声それぞれのキャプチャ履歴。
+    cfgの"cross_context_enabled"がONの場合、両者を発話時刻でマージして
+    「同じ会話」として文脈に含めることで、代名詞や話の流れを踏まえた
+    より自然な翻訳にする（AI翻訳エンジンのみ・トークン消費が増える）。
+    """
     cfg = cfg or {}
+    cross_enabled = bool(cfg.get("cross_context_enabled", False))
     engine = cfg.get("translate_engine", "deepl")
+    if engine == "deepl":
+        # DeepLはプロンプト不可なので文脈なし（高精度）
+        return deepl_translate(text, target, source, cfg.get("deepl_api_key", ""))
+
+    ctx_items = _merged_context(own_ctx_buf or [], other_ctx_buf or [],
+                                 own_tag, other_tag, cross_enabled)
     if engine == "gemini":
         return gemini_translate(text, target, source,
-                                cfg.get("gemini_api_key", ""), ctx_buf)
+                                cfg.get("gemini_api_key", ""), ctx_items, cross_enabled)
     elif engine == "claude":
         return claude_translate(text, target, source,
-                                cfg.get("claude_api_key", ""), ctx_buf)
+                                cfg.get("claude_api_key", ""), ctx_items, cross_enabled)
     elif engine == "openai":
         return openai_translate(text, target, source,
-                                cfg.get("openai_api_key", ""), ctx_buf)
+                                cfg.get("openai_api_key", ""), ctx_items, cross_enabled)
     else:
-        # DeepLはプロンプト不可なので文脈なし（高精度）
         return deepl_translate(text, target, source, cfg.get("deepl_api_key", ""))
 
 # ===== VRChat OSC =====
@@ -1575,38 +1621,47 @@ class _FinalSafeAudioQueue:
     """音声処理キュー。
     処理が音声取り込みに追いつかない（＝CPUモードで遅い等）場合でも、
     「確定(is_final=True)」の音声チャンクだけは絶対に取りこぼさない。
-    輻輳時に間引かれるのは「途中経過(is_final=False)」のみ。
-    ※ 旧実装(queue.Queue)は満杯時に先頭を無条件破棄していたため、
-      確定分がまれに失われ「相手の声（翻訳結果）」に反映されないことがあった。
+
+    途中経過(is_final=False)は「最新の1件」だけを保持する。
+    リアルタイム途中経過はrealtime_interval秒ごとに、話している間ずっと
+    蓄積中のバッファ全体を再度Whisperに投げ直す仕組みのため、CPUモード等で
+    1回のtranscribe()がその間隔より長くかかると、古い途中経過が処理待ちの
+    まま溜まり続けてしまう。溜まった古い途中経過を律儀に順番通り処理すると、
+    その分だけ「確定」結果の表示が遅れ、体感の遅延が雪だるま式に悪化する。
+    そのため途中経過は常に最新の1件で上書きし、かつ確定分があれば
+    途中経過より確定分を優先して取り出すことで、無駄な再処理を避けて
+    「入力してから結果が出るまで」の遅延を最小化する。
     """
     def __init__(self, maxsize=8):
         self._maxsize = maxsize
-        self._buf = collections.deque()
+        self._finals = collections.deque()
+        self._interim = None
         self._cv = threading.Condition()
 
     def put(self, item):
         _audio, is_final = item
         with self._cv:
             if is_final:
-                self._buf.append(item)
+                if len(self._finals) >= self._maxsize:
+                    self._finals.popleft()
+                self._finals.append(item)
             else:
-                if len(self._buf) >= self._maxsize:
-                    for i, (_a, f) in enumerate(self._buf):
-                        if not f:
-                            del self._buf[i]
-                            break
-                    else:
-                        # 全件が確定待ちで埋まっている場合は、この途中経過は諦める
-                        return
-                self._buf.append(item)
+                # 古い途中経過は破棄し、常に最新の1件だけを保持する
+                self._interim = item
             self._cv.notify()
 
     def get(self, timeout=1.0):
         with self._cv:
-            if not self._buf:
-                if not self._cv.wait_for(lambda: bool(self._buf), timeout=timeout):
+            if not self._finals and self._interim is None:
+                if not self._cv.wait_for(
+                        lambda: self._finals or self._interim is not None,
+                        timeout=timeout):
                     raise TimeoutError
-            return self._buf.popleft()
+            # 確定分を優先して取り出す（途中経過より鮮度・重要度が高い）
+            if self._finals:
+                return self._finals.popleft()
+            item, self._interim = self._interim, None
+            return item
 
 
 class PhotoLogBox(tk.Frame):
@@ -1713,16 +1768,22 @@ class PhotoLogBox(tk.Frame):
             y += 10
         total_h = max(y + 6, ch)
 
-        bgphoto = None
+        bg_result = None
         try:
-            bgphoto = self.app._make_scroll_bg(cw, total_h)
+            bg_result = self.app._make_scroll_bg(cw, total_h)
         except Exception as e:
             write_log(f"ボックス背景生成エラー: {e}")
 
         self.canvas.delete("all")
-        if bgphoto is not None:
+        if bg_result is not None:
+            bgphoto, pair_h = bg_result
             self._bg_photo = bgphoto
-            self.canvas.create_image(0, 0, anchor="nw", image=bgphoto)
+            # 同じタイル画像をCanvas上で縦方向に繰り返し配置してtotal_hを覆う
+            # （生成コストはタイル1組分のみで一定、会話の長さに影響されない）
+            yy = 0
+            while yy < total_h:
+                self.canvas.create_image(0, yy, anchor="nw", image=bgphoto)
+                yy += pair_h
         else:
             self._bg_photo = None
         for (yy, ln, fnt, color) in layout:
@@ -1902,31 +1963,31 @@ class App:
             self.log(f"背景画像の適用に失敗しました: {e}", "warn")
 
     def _make_scroll_bg(self, w, h):
-        """PhotoLogBox用：幅w×高さhのキャンバス全体を覆う背景画像を生成して返す。
-        元写真を横幅にカバーフィットさせたタイルを縦に敷き詰め（交互に上下反転して
-        継ぎ目を目立たなくする）、指定濃度で暗めのベースとブレンドしてから返す。
-        これをCanvasにそのまま描画し、その上に文字を重ねるため、
-        文字の背後に実際の写真ピクセルが本当に透けて見える。"""
+        """PhotoLogBox用：幅wの繰り返しタイル画像（通常タイル＋上下反転タイルの
+        2枚組）を1組だけ生成して返す。呼び出し側がこれを縦方向に繰り返し
+        配置してh(会話ログの全高さ)を覆う。
+
+        以前は毎回h(=会話履歴全体の高さ)ぶんの巨大な画像を1枚生成していたため、
+        会話が長くなるほど1メッセージ追加するたびの処理コストが増え続け、
+        Tkinterのメインスレッドが詰まって体感速度が悪化する不具合があった。
+        タイル1組だけ生成してCanvas側で使い回す方式にすることで、生成コストを
+        会話の長さによらず一定に保つ。"""
         if not _PIL_OK or not getattr(self, "_bg_src_img", None):
             return None
         try:
             w = max(int(w), 10)
-            h = max(int(h), 10)
             src = self._bg_src_img
             sw, sh = src.size
             tile_h = max(1, int(w * sh / sw))
             tile = src.resize((w, tile_h), Image.LANCZOS)
             tile_flip = tile.transpose(Image.FLIP_TOP_BOTTOM)
-            canvas_img = Image.new("RGB", (w, h))
-            y, i = 0, 0
-            while y < h:
-                canvas_img.paste(tile if i % 2 == 0 else tile_flip, (0, y))
-                y += tile_h
-                i += 1
+            pair = Image.new("RGB", (w, tile_h * 2))
+            pair.paste(tile, (0, 0))
+            pair.paste(tile_flip, (0, tile_h))
             opacity = max(0.05, min(0.95, float(self.cfg.get("box_tint_opacity", 0.42))))
-            overlay = Image.new("RGB", canvas_img.size, (0x08, 0x09, 0x10))
-            blended = Image.blend(overlay, canvas_img, opacity)
-            return ImageTk.PhotoImage(blended)
+            overlay = Image.new("RGB", pair.size, (0x08, 0x09, 0x10))
+            blended = Image.blend(overlay, pair, opacity)
+            return ImageTk.PhotoImage(blended), tile_h
         except Exception as e:
             write_log(f"ボックス背景画像生成エラー: {e}")
             return None
@@ -2348,6 +2409,19 @@ class App:
                  command=_upd_rt).pack(side="left", padx=8)
         note("話している最中もこの間隔ごとに途中経過を翻訳・表示/送信します（20秒などでの強制打ち切りは行いません）\n短くするほど反応は速くなりますが処理負荷が増えます。推奨: 2.0〜3.0秒")
 
+        # 会話文脈のクロス参照（自分の声/相手の声を発話時刻でマージ）
+        self.v_crossctx = tk.BooleanVar(value=self.cfg.get("cross_context_enabled", False))
+        f_cc = tk.Frame(inner, bg="#12131f"); f_cc.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Checkbutton(
+            f_cc, text="相手の声と自分の声をまとめて会話の文脈として翻訳に使う（AI翻訳エンジンのみ）",
+            variable=self.v_crossctx,
+            bg="#12131f", fg="#e0e0ff", selectcolor="#1b1e30",
+            activebackground="#12131f", activeforeground="#aaaaff",
+            font=("Segoe UI", 10)).pack(side="left")
+        note("ONにすると、発話した時刻をもとに「相手の声」と「自分の声」の直近のやり取りを時系列にまとめてAIに渡し、\n"
+             "代名詞や話の流れを踏まえた自然な翻訳にします。DeepLには効果がありません。\n"
+             "⚠ 1回の翻訳ごとに送るテキスト量が増えるため、APIのトークン消費（＝料金）が増加します")
+
         # 言語
         sec(t("sec_lang", L))
         lang_vals = [f"{k} ({v})" for k, v in LANG_NAMES.items()]
@@ -2538,6 +2612,7 @@ class App:
         self.cfg["loopback_whisper_model"] = self.v_model_other.get().split(" ")[0]
         self.cfg["compute_device"] = self.v_device.get().strip() or "auto"
         self.cfg["realtime_enabled"] = bool(self.v_realtime.get())
+        self.cfg["cross_context_enabled"] = bool(self.v_crossctx.get())
         self.cfg["bg_image_path"] = self.v_bgpath.get().strip() or None
         self.cfg["bg_image_opacity"] = round(float(self.v_bgopacity.get()), 2)
         self.cfg["box_tint_opacity"] = round(float(self.v_boxtint.get()), 2)
@@ -2823,7 +2898,9 @@ class App:
                 def _do_translate(tgt, results=translations):
                     result = translate(text, target=tgt,
                                        source=self.cfg["my_lang_from"],
-                                       cfg=self.cfg, ctx_buf=_ctx_my)
+                                       cfg=self.cfg,
+                                       own_ctx_buf=_ctx_my, other_ctx_buf=_ctx_other,
+                                       own_tag="You", other_tag="Friend")
                     results[tgt] = result
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as ex:
@@ -2893,7 +2970,9 @@ class App:
                 if not text:
                     continue
                 translated = translate(text, target=self.cfg["target_lang"],
-                                       cfg=self.cfg, ctx_buf=_ctx_other)
+                                       cfg=self.cfg,
+                                       own_ctx_buf=_ctx_other, other_ctx_buf=_ctx_my,
+                                       own_tag="Friend", other_tag="You")
                 if is_final:
                     # 確定: 文脈バッファへ記録し、ボックスに追記、途中経過表示をクリア
                     _add_ctx(_ctx_other, text, translated)
