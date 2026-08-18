@@ -208,6 +208,12 @@ DEFAULTS = {
     "accent_color": "#8b7cf6",      # UIアクセントカラー（ロゴ帯・強調テキストなど）
     "other_box_color": "#8888ff",   # 「相手の声」パネル見出し色
     "my_box_color": "#ff8888",      # 「自分の声」パネル見出し色
+    "btn_bg_color": "#2b2f5c",      # ボタンの背景色
+    "btn_fg_color": "#e0e0ff",      # ボタンの文字色
+    "tab_bg_color": "#1b1e30",      # タブ（非選択時）の背景色
+    "panel_bg_color": "#12131f",    # 背景画像未設定時のパネル基調色
+    "log_fg_color": "#666688",      # ログ欄の文字色
+    "ui_font_family": "Segoe UI",   # UI全体のフォント
 }
 
 LANG_NAMES = {
@@ -1793,6 +1799,123 @@ class PhotoLogBox(tk.Frame):
         self.canvas.yview_moveto(1.0)
 
 
+# ===== Canvas描画ベースの軽量ウィジェット =====
+# 背景画像を「隙間」ではなく画面のほぼ全域に本当に描画するため、
+# 単色背景を塗るtk.Label/tk.Button/tk.Frameの代わりに、
+# 背景画像が合成済みのCanvas上に直接テキストやボタンを描画する。
+# 既存コードの self.xxx.config(text=, fg=, bg=, state=) 呼び出しをそのまま
+# 使えるよう、tk.Label/tk.Buttonに近い最小限のAPIを持たせている。
+
+class CanvasLabel:
+    """canvas.create_textの薄いラッパー。tk.Labelの.config(text=, fg=)相当。"""
+    def __init__(self, canvas, x, y, text="", fill="#e0e0ff",
+                 font=("Segoe UI", 10), anchor="nw", width=None, justify="left"):
+        self.canvas = canvas
+        kw = {"anchor": anchor, "fill": fill, "font": font, "justify": justify}
+        if width:
+            kw["width"] = width
+        self.id = canvas.create_text(x, y, text=text, **kw)
+
+    def config(self, **kw):
+        m = {}
+        if "text" in kw: m["text"] = kw["text"]
+        if "fg" in kw: m["fill"] = kw["fg"]
+        if "font" in kw: m["font"] = kw["font"]
+        if m:
+            self.canvas.itemconfig(self.id, **m)
+
+    def coords(self, x, y):
+        self.canvas.coords(self.id, x, y)
+
+
+class CanvasSwatch:
+    """色見本用の小さな矩形。tk.Labelのbg=でのスウォッチ表示の代わり。"""
+    def __init__(self, canvas, x, y, w, h, bg="#888888", text="", fg="#111122",
+                 font=("Segoe UI", 9)):
+        self.canvas = canvas
+        self.rect = canvas.create_rectangle(x, y, x + w, y + h, fill=bg, outline="")
+        self.text_id = None
+        if text:
+            self.text_id = canvas.create_text(x + w / 2, y + h / 2, text=text,
+                                               fill=fg, font=font)
+
+    def config(self, **kw):
+        if "bg" in kw:
+            self.canvas.itemconfig(self.rect, fill=kw["bg"])
+        if "fg" in kw and self.text_id:
+            self.canvas.itemconfig(self.text_id, fill=kw["fg"])
+
+
+class CanvasButton:
+    """矩形+テキストで描く簡易ボタン。tk.Buttonの
+    .config(state=, text=, bg=, fg=) 相当のAPIを持つ。"""
+    def __init__(self, canvas, x, y, w, h, text, command=None,
+                 bg="#2b2f5c", fg="#e0e0ff", hover_bg=None,
+                 font=("Segoe UI", 10, "bold"),
+                 disabled_bg="#22232f", disabled_fg="#55566a", state="normal"):
+        self.canvas = canvas
+        self.command = command
+        self.bg = bg
+        self.fg = fg
+        self.hover_bg = hover_bg or bg
+        self.disabled_bg = disabled_bg
+        self.disabled_fg = disabled_fg
+        self._state = state
+        self.rect = canvas.create_rectangle(x, y, x + w, y + h, outline="", width=0)
+        self.label = canvas.create_text(x + w / 2, y + h / 2, text=text,
+                                        font=font)
+        for item in (self.rect, self.label):
+            canvas.tag_bind(item, "<Button-1>", self._on_click)
+            canvas.tag_bind(item, "<Enter>", self._on_enter)
+            canvas.tag_bind(item, "<Leave>", self._on_leave)
+        self._apply_visual()
+
+    def _apply_visual(self, hover=False):
+        if self._state == "disabled":
+            self.canvas.itemconfig(self.rect, fill=self.disabled_bg)
+            self.canvas.itemconfig(self.label, fill=self.disabled_fg)
+        else:
+            self.canvas.itemconfig(self.rect, fill=self.hover_bg if hover else self.bg)
+            self.canvas.itemconfig(self.label, fill=self.fg)
+
+    def _on_click(self, _evt):
+        if self._state != "disabled" and self.command:
+            self.command()
+
+    def _on_enter(self, _evt):
+        if self._state != "disabled":
+            self._apply_visual(hover=True)
+            self.canvas.config(cursor="hand2")
+
+    def _on_leave(self, _evt):
+        self._apply_visual(hover=False)
+        self.canvas.config(cursor="")
+
+    def config(self, **kw):
+        if "state" in kw:
+            self._state = kw["state"]
+        if "text" in kw:
+            self.canvas.itemconfig(self.label, text=kw["text"])
+        if "bg" in kw:
+            self.bg = kw["bg"]
+        if "fg" in kw:
+            self.fg = kw["fg"]
+        self._apply_visual()
+
+    def move(self, x, y, w, h):
+        self.canvas.coords(self.rect, x, y, x + w, y + h)
+        self.canvas.coords(self.label, x + w / 2, y + h / 2)
+
+
+class _YCursor:
+    """設定タブの行を上から積み上げていくための単純な縦位置カウンター。"""
+    def __init__(self, y=16):
+        self.y = y
+
+    def advance(self, dy):
+        self.y += dy
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1825,8 +1948,15 @@ class App:
         self.accent = self.cfg.get("accent_color") or "#8b7cf6"
         self.other_color = self.cfg.get("other_box_color") or "#8888ff"
         self.my_color = self.cfg.get("my_box_color") or "#ff8888"
-        self._bg_photo = None  # PhotoImage参照保持用（GC対策）
-        self._bg_labels = []   # 複数箇所（root/各タブ）に敷いた背景ラベルの参照
+        # 背景画像を敷いている各Canvas -> 使用中PhotoImageのリスト（GC対策）
+        self._bg_tile_photos = {}
+        # 追加でカスタマイズ可能なテーマ項目（ボタン/タブ/ログ文字色・フォント）
+        self.btn_bg_color   = self.cfg.get("btn_bg_color")   or "#2b2f5c"
+        self.btn_fg_color   = self.cfg.get("btn_fg_color")   or "#e0e0ff"
+        self.tab_bg_color   = self.cfg.get("tab_bg_color")   or "#1b1e30"
+        self.panel_bg_color = self.cfg.get("panel_bg_color") or "#12131f"
+        self.log_fg_color   = self.cfg.get("log_fg_color")   or "#666688"
+        self.ui_font_family = self.cfg.get("ui_font_family") or "Segoe UI"
 
         self._build_ui()
         self._init_osc()
@@ -1893,85 +2023,14 @@ class App:
             self.log(f"OSC init error: {e}", "error")
 
     # ── 背景装飾画像 ──
-    def _bg_target_photo(self, widget, base_bg, opacity, min_w=100, min_h=100):
-        """widgetのサイズに合わせて背景画像を切り出し・不透明度合成したPIL Imageと
-        表示用PhotoImageを返す"""
-        w = max(widget.winfo_width(), min_w)
-        h = max(widget.winfo_height(), min_h)
-        src_w, src_h = self._bg_src_img.size
-        scale = max(w / src_w, h / src_h)
-        new_w, new_h = max(1, int(src_w * scale) + 1), max(1, int(src_h * scale) + 1)
-        img = self._bg_src_img.resize((new_w, new_h), Image.LANCZOS)
-        left, top = (new_w - w) // 2, (new_h - h) // 2
-        img = img.crop((left, top, left + w, top + h))
-        overlay = Image.new("RGB", img.size, base_bg)
-        blended = Image.blend(overlay, img, opacity)
-        return ImageTk.PhotoImage(blended), blended
+    def _make_bg_tile(self, w, opacity):
+        """幅wの繰り返しタイル画像（通常タイル＋上下反転タイルの2枚組）を
+        1組だけ生成して返す (photo, tile_h)。呼び出し側がこれを縦方向に
+        繰り返し配置して任意の高さを覆う。
 
-    def _apply_bg_image(self):
-        """設定された背景画像を、ルートウィンドウおよび各タブの中身の裏側に敷く（任意機能。
-        未設定 or Pillow未導入の場合は何もせず従来通りの見た目のまま）。
-        会話ボックス（相手の声/自分の声）はPhotoLogBox（Canvas描画）が
-        本物の写真ピクセルをそのまま背景に描画し、その上に文字を重ねるため、
-        本当の意味でのピクセル単位の透過表示になる。"""
-        path = self.cfg.get("bg_image_path")
-        if not path or not os.path.exists(path):
-            for lbl in getattr(self, "_bg_labels", []):
-                try: lbl.destroy()
-                except Exception: pass
-            self._bg_labels = []
-            self._bg_src_img = None
-            self._refresh_log_boxes()
-            return
-        if not _PIL_OK:
-            self.log("背景画像を使うには Pillow が必要です（pip install Pillow）", "warn")
-            return
-        try:
-            self.root.update_idletasks()
-            self._bg_src_img = Image.open(path).convert("RGB")
-            opacity = max(0.05, min(0.95, float(self.cfg.get("bg_image_opacity", 0.32))))
-
-            for lbl in getattr(self, "_bg_labels", []):
-                try: lbl.destroy()
-                except Exception: pass
-            self._bg_labels = []
-            self._bg_photos = []
-
-            # ルート（タイトルバー周り・タブの余白）
-            photo, _root_img = self._bg_target_photo(self.root, (0x12, 0x13, 0x1f), opacity, 940, 700)
-            self._bg_photos.append(photo)
-            lbl = tk.Label(self.root, image=photo, bd=0)
-            lbl.place(x=0, y=0, relwidth=1, relheight=1)
-            lbl.lower()
-            self._bg_labels.append(lbl)
-
-            # 各タブの中身（メイン/設定）にも敷いて、タブ切替後も画像が見えるようにする
-            for tab in (getattr(self, "main_tab", None), getattr(self, "cfg_tab", None)):
-                if tab is None:
-                    continue
-                tphoto, _ = self._bg_target_photo(tab, (0x12, 0x13, 0x1f), opacity, 900, 600)
-                self._bg_photos.append(tphoto)
-                tlbl = tk.Label(tab, image=tphoto, bd=0)
-                tlbl.place(x=0, y=0, relwidth=1, relheight=1)
-                tlbl.lower()
-                self._bg_labels.append(tlbl)
-
-            self._bg_photo = self._bg_photos[0] if self._bg_photos else None
-            self._refresh_log_boxes()
-        except Exception as e:
-            write_log(f"背景画像適用エラー: {e}")
-            self.log(f"背景画像の適用に失敗しました: {e}", "warn")
-
-    def _make_scroll_bg(self, w, h):
-        """PhotoLogBox用：幅wの繰り返しタイル画像（通常タイル＋上下反転タイルの
-        2枚組）を1組だけ生成して返す。呼び出し側がこれを縦方向に繰り返し
-        配置してh(会話ログの全高さ)を覆う。
-
-        以前は毎回h(=会話履歴全体の高さ)ぶんの巨大な画像を1枚生成していたため、
-        会話が長くなるほど1メッセージ追加するたびの処理コストが増え続け、
-        Tkinterのメインスレッドが詰まって体感速度が悪化する不具合があった。
-        タイル1組だけ生成してCanvas側で使い回す方式にすることで、生成コストを
-        会話の長さによらず一定に保つ。"""
+        タイル1組だけ生成して使い回すことで、生成コストを対象領域の
+        高さによらず一定に保つ（会話が長くなっても/ウィンドウが大きくても
+        処理が重くならない）。"""
         if not _PIL_OK or not getattr(self, "_bg_src_img", None):
             return None
         try:
@@ -1984,13 +2043,69 @@ class App:
             pair = Image.new("RGB", (w, tile_h * 2))
             pair.paste(tile, (0, 0))
             pair.paste(tile_flip, (0, tile_h))
-            opacity = max(0.05, min(0.95, float(self.cfg.get("box_tint_opacity", 0.42))))
+            opacity = max(0.05, min(0.95, float(opacity)))
             overlay = Image.new("RGB", pair.size, (0x08, 0x09, 0x10))
             blended = Image.blend(overlay, pair, opacity)
             return ImageTk.PhotoImage(blended), tile_h
         except Exception as e:
-            write_log(f"ボックス背景画像生成エラー: {e}")
+            write_log(f"背景タイル生成エラー: {e}")
             return None
+
+    def _make_scroll_bg(self, w, h):
+        """PhotoLogBox（会話ボックス）用の背景タイル。濃さは box_tint_opacity。"""
+        return self._make_bg_tile(w, self.cfg.get("box_tint_opacity", 0.42))
+
+    def _paint_canvas_bg(self, canvas, w, h):
+        """任意のCanvasの(0,0)-(w,h)全体に背景画像タイルを敷き詰める。
+        ボタンや設定パネルもCanvas上に直接描画しているため、隙間だけでなく
+        画面のほぼ全域に本物の写真ピクセルが透けて見える。
+        未設定/Pillow未導入の場合はCanvas自体の単色背景のまま。"""
+        canvas.delete("bgtile")
+        self._bg_tile_photos.pop(canvas, None)
+        if not _PIL_OK or not getattr(self, "_bg_src_img", None):
+            return
+        result = self._make_bg_tile(w, self.cfg.get("bg_image_opacity", 0.32))
+        if result is None:
+            return
+        photo, tile_h = result
+        self._bg_tile_photos[canvas] = photo  # GC対策（参照保持）
+        y = 0
+        while y < h:
+            canvas.create_image(0, y, anchor="nw", image=photo, tags="bgtile")
+            y += tile_h
+        canvas.tag_lower("bgtile")
+
+    def _apply_bg_image(self):
+        """設定された背景画像を読み込み、アプリ全体のCanvas
+        （タイトルバー・タブバー・翻訳画面・設定画面）と会話ボックスに反映する。
+        未設定 or Pillow未導入の場合は単色テーマのまま。"""
+        path = self.cfg.get("bg_image_path")
+        if not path or not os.path.exists(path):
+            self._bg_src_img = None
+        elif not _PIL_OK:
+            self.log("背景画像を使うには Pillow が必要です（pip install Pillow）", "warn")
+            self._bg_src_img = None
+        else:
+            try:
+                self._bg_src_img = Image.open(path).convert("RGB")
+            except Exception as e:
+                write_log(f"背景画像読み込みエラー: {e}")
+                self.log(f"背景画像の読み込みに失敗しました: {e}", "warn")
+                self._bg_src_img = None
+        self._repaint_all_bg()
+
+    def _repaint_all_bg(self):
+        self.root.update_idletasks()
+        for canvas in (getattr(self, "title_canvas", None),
+                       getattr(self, "tabbar_canvas", None),
+                       getattr(self, "main_canvas", None),
+                       getattr(self, "cfg_canvas", None)):
+            if canvas is None:
+                continue
+            w = max(canvas.winfo_width(), 10)
+            h = max(getattr(canvas, "bg_height", 0), canvas.winfo_height(), 10)
+            self._paint_canvas_bg(canvas, w, h)
+        self._refresh_log_boxes()
 
     def _refresh_log_boxes(self):
         for box in (getattr(self, "other_box", None), getattr(self, "my_box", None)):
@@ -2004,204 +2119,285 @@ class App:
                 self.root.after_cancel(self._bg_resize_job)
             except Exception:
                 pass
-        self._bg_resize_job = self.root.after(250, self._apply_bg_image)
+        def _do():
+            self._relayout_main()
+            self._apply_bg_image()
+        self._bg_resize_job = self.root.after(250, _do)
 
-    # ── UI構築 ──
+    # ── UI構築（Canvas描画ベース。ボタンや設定パネルも含め背景画像が
+    # 隙間だけでなく画面のほぼ全域に本当に透けて見えるようにしている）──
     def _build_ui(self):
         L = self.lang
         self.root.bind("<Configure>", self._on_root_resize)
-        # タイトルバー
-        bar = tk.Frame(self.root, bg="#09090f", pady=0)
-        bar.pack(fill="x")
 
-        # 左: グラデーション風ロゴエリア
-        logo_frame = tk.Frame(bar, bg="#09090f")
-        logo_frame.pack(side="left", padx=0, pady=0)
+        # ── タイトルバー ──
+        tc = tk.Canvas(self.root, height=54, bg="#09090f", highlightthickness=0)
+        tc.pack(fill="x")
+        tc.bg_height = 54
+        self.title_canvas = tc
 
-        # ブランドカラー: アクセントライン（設定でカスタマイズ可能）
-        accent_bar = tk.Frame(logo_frame, bg=self.accent, width=4)
-        accent_bar.pack(side="left", fill="y")
+        tc.create_rectangle(0, 0, 4, 54, fill=self.accent, outline="")
+        tc.create_text(20, 20, text="ぶいとら！", anchor="w",
+                       font=("Meiryo UI", 18, "bold"), fill="#ffffff")
+        tc.create_text(150, 15, text="VRChat", anchor="w",
+                       font=("Segoe UI", 8), fill=self.accent)
+        tc.create_text(150, 30, text="音声翻訳", anchor="w",
+                       font=("Segoe UI", 8), fill="#4ecca3")
 
-        logo_inner = tk.Frame(logo_frame, bg="#09090f")
-        logo_inner.pack(side="left", padx=14, pady=10)
+        self.dot = CanvasLabel(tc, 0, 27, text="◉", fill="#4a4a6a",
+                               font=("Segoe UI", 11), anchor="e")
+        self.stat_lbl = CanvasLabel(tc, 0, 27, text=t("status_stopped", L),
+                                    fill="#4a4a6a", font=("Segoe UI", 9), anchor="e")
 
-        # ぶいとら！ メインロゴ（大きめ・太字）
-        tk.Label(logo_inner,
-                 text="ぶいとら！",
-                 font=("Meiryo UI", 18, "bold"),
-                 bg="#09090f", fg="#ffffff").pack(side="left", anchor="center")
+        def _position_title_right(_evt=None):
+            w = tc.winfo_width()
+            tc.coords(self.dot.id, w - 16, 27)
+            tc.coords(self.stat_lbl.id, w - 30, 27)
+        tc.bind("<Configure>", _position_title_right)
 
-        # サブテキスト: VR音声翻訳
-        sub_frame = tk.Frame(logo_inner, bg="#09090f")
-        sub_frame.pack(side="left", padx=(10, 0), anchor="s")
-        tk.Label(sub_frame,
-                 text="VRChat",
-                 font=("Segoe UI", 8),
-                 bg="#09090f", fg=self.accent).pack(anchor="w")
-        tk.Label(sub_frame,
-                 text="音声翻訳",
-                 font=("Segoe UI", 8),
-                 bg="#09090f", fg="#4ecca3").pack(anchor="w")
+        # セパレーター
+        tk.Frame(self.root, bg=self.accent, height=2).pack(fill="x")
 
-        # 右: ステータス
-        right_frame = tk.Frame(bar, bg="#09090f")
-        right_frame.pack(side="right", padx=16, pady=10)
-        self.stat_lbl = tk.Label(right_frame, text=t("status_stopped", L),
-                                  font=("Segoe UI", 9),
-                                  bg="#09090f", fg="#4a4a6a")
-        self.stat_lbl.pack(side="right", padx=(6, 0))
-        self.dot = tk.Label(right_frame, text="◉",
-                            font=("Segoe UI", 11),
-                            bg="#09090f", fg="#4a4a6a")
-        self.dot.pack(side="right")
+        # ── タブバー ──
+        tb = tk.Canvas(self.root, height=36, bg="#0c0d16", highlightthickness=0)
+        tb.pack(fill="x")
+        tb.bg_height = 36
+        self.tabbar_canvas = tb
 
-        # セパレーターライン（グラデーション風に2色重ねる）
-        tk.Frame(self.root, bg=self.accent, height=1).pack(fill="x")
-        tk.Frame(self.root, bg="#12131f", height=1).pack(fill="x")
+        self._tab_buttons = {}
+        tx = 8
+        for key, label in (("main", t("tab_main", L)), ("settings", t("tab_settings", L))):
+            tw = 110
+            btn = CanvasButton(tb, tx, 4, tw, 28, label.strip(),
+                               command=lambda k=key: self._select_tab(k),
+                               bg=self.tab_bg_color, fg="#aaaacc", hover_bg="#2b2f5c",
+                               font=("Segoe UI", 10))
+            self._tab_buttons[key] = btn
+            tx += tw + 4
 
-        # タブ
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("TNotebook", background="#12131f", borderwidth=0)
-        style.configure("TNotebook.Tab", background="#1b1e30",
-                        foreground="#aaaacc", font=("Segoe UI", 10),
-                        padding=[14, 5])
-        style.map("TNotebook.Tab",
-                  background=[("selected", "#2b2f5c")],
-                  foreground=[("selected", self.accent)])
+        # ── コンテンツ領域（タブごとに1枚のFrameを重ねてtkraiseで切り替え）──
+        content = tk.Frame(self.root, bg=self.panel_bg_color)
+        content.pack(fill="both", expand=True)
 
-        nb = ttk.Notebook(self.root)
-        nb.pack(fill="both", expand=True, padx=8, pady=4)
-
-        main_tab = tk.Frame(nb, bg="#12131f")
-        nb.add(main_tab, text=t("tab_main", L))
-        cfg_tab = tk.Frame(nb, bg="#12131f")
-        nb.add(cfg_tab, text=t("tab_settings", L))
+        main_tab = tk.Frame(content, bg=self.panel_bg_color)
+        cfg_tab = tk.Frame(content, bg=self.panel_bg_color)
+        for f in (main_tab, cfg_tab):
+            f.place(x=0, y=0, relwidth=1, relheight=1)
         self.main_tab = main_tab
         self.cfg_tab = cfg_tab
 
         self._build_main(main_tab)
         self._build_settings(cfg_tab)
 
+        self._select_tab("main")
+
         # タブが構築され実サイズが確定してから背景画像を敷く
-        # （タブの中まで画像が見えるよう、ルート/各タブそれぞれに適用）
         self.root.after(50, self._apply_bg_image)
 
-    def _lf(self, p, txt, fg):
-        return tk.LabelFrame(p, text=txt, bg="#12131f", fg=fg,
-                              font=("Segoe UI", 10, "bold"),
-                              bd=1, relief="solid")
+    def _select_tab(self, key):
+        self._active_tab = key
+        for k, btn in self._tab_buttons.items():
+            if k == key:
+                btn.config(bg="#2b2f5c", fg=self.accent)
+            else:
+                btn.config(bg=self.tab_bg_color, fg="#aaaacc")
+        (self.main_tab if key == "main" else self.cfg_tab).tkraise()
 
     def _build_main(self, p):
         L = self.lang
-        lf1 = self._lf(p, t("lbl_other_box", L), self.other_color)
-        lf1.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        c = tk.Canvas(p, bg=self.panel_bg_color, highlightthickness=0)
+        c.pack(fill="both", expand=True)
+        self.main_canvas = c
+
+        self._hdr_other = c.create_text(0, 0, anchor="nw",
+            text=t("lbl_other_box", L), fill=self.other_color,
+            font=("Segoe UI", 10, "bold"))
         self.other_box = PhotoLogBox(
-            lf1, app=self, hdr_c="#445566", orig_c="#ccddee", tr_c="#88ffcc",
+            c, app=self, hdr_c="#445566", orig_c="#ccddee", tr_c="#88ffcc",
             base_bg="#0a0b13", height=200)
-        self.other_box.pack(fill="both", expand=True, padx=4, pady=(4, 0))
-        self.other_interim_lbl = tk.Label(
-            lf1, text="", font=("Segoe UI", 10, "italic"),
-            bg="#12131f", fg="#6f7a99", anchor="w", justify="left")
-        self.other_interim_lbl.pack(fill="x", padx=8, pady=(2, 4))
+        self._win_other = c.create_window(0, 0, window=self.other_box, anchor="nw")
+        self.other_interim_lbl = CanvasLabel(c, 0, 0, text="", fill="#6f7a99",
+                                             font=("Segoe UI", 10, "italic"))
 
-        lf2 = self._lf(p, t("lbl_my_box", L), self.my_color)
-        lf2.pack(fill="both", expand=True, padx=10, pady=4)
+        self._hdr_my = c.create_text(0, 0, anchor="nw",
+            text=t("lbl_my_box", L), fill=self.my_color,
+            font=("Segoe UI", 10, "bold"))
         self.my_box = PhotoLogBox(
-            lf2, app=self, hdr_c="#664444", orig_c="#ffddaa", tr_c="#ffaa44",
+            c, app=self, hdr_c="#664444", orig_c="#ffddaa", tr_c="#ffaa44",
             base_bg="#0a0b13", height=160)
-        self.my_box.pack(fill="both", expand=True, padx=4, pady=(4, 0))
-        self.my_interim_lbl = tk.Label(
-            lf2, text="", font=("Segoe UI", 10, "italic"),
-            bg="#12131f", fg="#6f7a99", anchor="w", justify="left")
-        self.my_interim_lbl.pack(fill="x", padx=8, pady=(2, 4))
+        self._win_my = c.create_window(0, 0, window=self.my_box, anchor="nw")
+        self.my_interim_lbl = CanvasLabel(c, 0, 0, text="", fill="#6f7a99",
+                                          font=("Segoe UI", 10, "italic"))
 
-        lf3 = self._lf(p, t("lbl_log", L), "#444466")
-        lf3.pack(fill="x", padx=10, pady=(0, 4))
+        self._hdr_log = c.create_text(0, 0, anchor="nw",
+            text=t("lbl_log", L), fill="#8888aa", font=("Segoe UI", 10, "bold"))
         self.log_box = scrolledtext.ScrolledText(
-            lf3, height=3, bg="#0a0a10", fg="#666688",
+            c, bg="#0a0a10", fg=self.log_fg_color,
             font=("Consolas", 9), wrap="word", bd=0, state="disabled")
-        self.log_box.pack(fill="x", padx=4, pady=2)
+        self._win_log = c.create_window(0, 0, window=self.log_box, anchor="nw")
 
-        bf = tk.Frame(p, bg="#12131f")
-        bf.pack(fill="x", padx=10, pady=(0, 8))
+        self.btn_start = CanvasButton(
+            c, 0, 0, 120, 40, t("btn_start", L), command=self.start,
+            bg="#1a6b3c", fg="white", hover_bg="#25a05a", font=("Segoe UI", 12, "bold"))
+        self.btn_stop = CanvasButton(
+            c, 0, 0, 110, 40, t("btn_stop", L), command=self.stop,
+            bg="#6b1a1a", fg="white", hover_bg="#a02525",
+            font=("Segoe UI", 12, "bold"), state="disabled")
+        self._btn_clear = CanvasButton(
+            c, 0, 0, 90, 36, t("btn_clear", L), command=self.clear,
+            bg=self.btn_bg_color, fg=self.btn_fg_color, hover_bg="#3a3d6a",
+            font=("Segoe UI", 10))
+        self.model_lbl = CanvasLabel(c, 0, 0, text=t("whisper_unloaded", L),
+                                     fill="#888", font=("Segoe UI", 9), anchor="e")
 
-        self.btn_start = tk.Button(
-            bf, text=t("btn_start", L), font=("Segoe UI", 12, "bold"),
-            bg="#1a6b3c", fg="white", activebackground="#25a05a",
-            relief="flat", padx=20, pady=6, cursor="hand2",
-            command=self.start)
-        self.btn_start.pack(side="left", padx=4)
+        c.bind("<Configure>", self._relayout_main)
+        self.root.after(30, self._relayout_main)
 
-        self.btn_stop = tk.Button(
-            bf, text=t("btn_stop", L), font=("Segoe UI", 12, "bold"),
-            bg="#6b1a1a", fg="white", activebackground="#a02525",
-            relief="flat", padx=20, pady=6, cursor="hand2",
-            command=self.stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=4)
+    def _relayout_main(self, _evt=None):
+        """main_canvas上の各要素の位置・サイズを現在のウィンドウサイズに
+        合わせて再計算する。背景タイルの再合成自体は行わない（軽量・
+        リサイズ中も滑らかに動くようにするため）。実際の再合成は
+        _on_root_resize経由でデバウンスされた_apply_bg_imageが行う。"""
+        c = getattr(self, "main_canvas", None)
+        if c is None:
+            return
+        W = max(c.winfo_width(), 300)
+        H = max(c.winfo_height(), 200)
+        pad = 10
+        content_w = max(200, W - pad * 2)
 
-        tk.Button(bf, text=t("btn_clear", L), font=("Segoe UI", 10),
-                  bg="#2a2c47", fg="#aaaacc", relief="flat",
-                  padx=14, pady=6, cursor="hand2",
-                  command=self.clear).pack(side="left", padx=4)
+        hdr_h, interim_h, log_hdr_h, log_h, btn_h, gap = 22, 18, 20, 64, 40, 6
+        fixed = (hdr_h + interim_h) * 2 + log_hdr_h + log_h + btn_h + pad * 2 + gap * 5
+        remaining = max(160, H - fixed)
+        other_h = max(70, int(remaining * 0.58))
+        my_h = max(60, remaining - other_h)
 
-        self.model_lbl = tk.Label(bf, text=t("whisper_unloaded", L),
-                                   font=("Segoe UI", 9),
-                                   bg="#12131f", fg="#888")
-        self.model_lbl.pack(side="right", padx=8)
+        y = pad
+        c.coords(self._hdr_other, pad, y); y += hdr_h
+        c.coords(self._win_other, pad, y)
+        c.itemconfig(self._win_other, width=content_w, height=other_h)
+        y += other_h + 2
+        self.other_interim_lbl.coords(pad + 4, y)
+        y += interim_h + gap
+
+        c.coords(self._hdr_my, pad, y); y += hdr_h
+        c.coords(self._win_my, pad, y)
+        c.itemconfig(self._win_my, width=content_w, height=my_h)
+        y += my_h + 2
+        self.my_interim_lbl.coords(pad + 4, y)
+        y += interim_h + gap
+
+        c.coords(self._hdr_log, pad, y); y += log_hdr_h
+        c.coords(self._win_log, pad, y)
+        c.itemconfig(self._win_log, width=content_w, height=log_h)
+        y += log_h + gap
+
+        self.btn_start.move(pad, y, 120, btn_h)
+        self.btn_stop.move(pad + 124, y, 110, btn_h)
+        self._btn_clear.move(pad + 238, y, 90, btn_h - 4)
+        self.model_lbl.coords(W - pad, y + btn_h / 2)
+
+        c.configure(scrollregion=(0, 0, W, y + btn_h + pad))
+        c.bg_height = y + btn_h + pad
 
     def _build_settings(self, p):
         L = self.lang
-        c = tk.Canvas(p, bg="#12131f", highlightthickness=0)
+        c = tk.Canvas(p, bg=self.panel_bg_color, highlightthickness=0)
         sb = ttk.Scrollbar(p, orient="vertical", command=c.yview)
         c.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         c.pack(side="left", fill="both", expand=True)
-        inner = tk.Frame(c, bg="#12131f")
-        win = c.create_window((0, 0), window=inner, anchor="nw")
-        c.bind("<Configure>", lambda e: c.itemconfig(win, width=e.width))
-        inner.bind("<Configure>",
-                   lambda e: c.configure(scrollregion=c.bbox("all")))
+        self.cfg_canvas = c
 
-        lkw = {"bg": "#12131f", "fg": "#aaaacc", "font": ("Segoe UI", 10)}
-        ekw = {"bg": "#1b1e30", "fg": "#e0e0ff", "font": ("Segoe UI", 10),
-               "insertbackground": "white", "relief": "flat",
-               "highlightthickness": 1, "highlightbackground": "#34375c",
-               "highlightcolor": "#6666ff"}
+        def _on_wheel(evt):
+            c.yview_scroll(int(-evt.delta / 40), "units")
+        c.bind("<MouseWheel>", _on_wheel)
+        c.bind("<Button-4>", lambda e: c.yview_scroll(-2, "units"))
+        c.bind("<Button-5>", lambda e: c.yview_scroll(2, "units"))
+
+        CONTENT_W = 880
+        LABEL_W = 230
+        VAL_X = CONTENT_W - 30
+        FONT = self.ui_font_family
+        Y = _YCursor(16)
 
         def sec(txt):
-            tk.Label(inner, text=txt, bg="#2b2f5c", fg="#8888ff",
-                     font=("Segoe UI", 10, "bold"),
-                     anchor="w", padx=8, pady=4
-                     ).pack(fill="x", padx=16, pady=(12, 2))
-
-        def row(label, var, show=""):
-            f = tk.Frame(inner, bg="#12131f")
-            f.pack(fill="x", padx=16, pady=5)
-            tk.Label(f, text=label, width=26, anchor="w", **lkw).pack(side="left")
-            tk.Entry(f, textvariable=var, show=show, width=36, **ekw).pack(
-                side="left", padx=4)
-
-        def combo(label, var, vals):
-            f = tk.Frame(inner, bg="#12131f")
-            f.pack(fill="x", padx=16, pady=5)
-            tk.Label(f, text=label, width=26, anchor="w", **lkw).pack(side="left")
-            ttk.Combobox(f, textvariable=var, values=vals,
-                         width=28, state="readonly").pack(side="left", padx=4)
+            Y.advance(14)
+            c.create_rectangle(16, Y.y, CONTENT_W - 16, Y.y + 26,
+                               fill="#2b2f5c", outline="")
+            c.create_text(24, Y.y + 13, text=txt, fill="#8888ff",
+                          font=(FONT, 10, "bold"), anchor="w")
+            Y.advance(26 + 8)
 
         def note(txt):
-            tk.Label(inner, text=txt, bg="#12131f", fg="#555577",
-                     font=("Segoe UI", 9)).pack(anchor="w", padx=20)
+            lines = txt.count("\n") + 1
+            c.create_text(24, Y.y, text=txt, fill="#555577",
+                          font=(FONT, 9), anchor="nw",
+                          width=CONTENT_W - 48, justify="left")
+            Y.advance(14 * lines + 10)
+
+        def row(label, var, show=""):
+            c.create_text(20, Y.y + 11, text=label, fill="#aaaacc",
+                          font=(FONT, 10), anchor="w", width=LABEL_W)
+            e = tk.Entry(c, textvariable=var, show=show, width=36,
+                        bg="#1b1e30", fg="#e0e0ff", font=(FONT, 10),
+                        insertbackground="white", relief="flat",
+                        highlightthickness=1, highlightbackground="#34375c",
+                        highlightcolor="#6666ff")
+            c.create_window(20 + LABEL_W, Y.y, window=e, anchor="nw")
+            Y.advance(32)
+
+        def combo(label, var, vals):
+            c.create_text(20, Y.y + 11, text=label, fill="#aaaacc",
+                          font=(FONT, 10), anchor="w", width=LABEL_W)
+            cb = ttk.Combobox(c, textvariable=var, values=vals,
+                              width=28, state="readonly")
+            c.create_window(20 + LABEL_W, Y.y, window=cb, anchor="nw")
+            Y.advance(32)
+
+        def slider_row(label, var, frm, to, res, color, fmt):
+            c.create_text(20, Y.y + 11, text=label, fill="#aaaacc",
+                          font=(FONT, 10), anchor="w", width=LABEL_W)
+            val_lbl = CanvasLabel(c, VAL_X, Y.y + 11, text=fmt(var.get()),
+                                  fill=color, font=(FONT, 10, "bold"), anchor="e")
+            def _upd(v, _lbl=val_lbl, _fmt=fmt):
+                _lbl.config(text=_fmt(float(v)))
+            sc = tk.Scale(c, variable=var, from_=frm, to=to, resolution=res,
+                         orient="horizontal", length=200, bg=self.panel_bg_color,
+                         fg=color, troughcolor="#232540", highlightthickness=0,
+                         showvalue=False, command=_upd)
+            c.create_window(20 + LABEL_W, Y.y, window=sc, anchor="nw")
+            Y.advance(32)
+            return val_lbl
+
+        def check_row(text, var):
+            cb = tk.Checkbutton(c, text=text, variable=var,
+                                bg=self.panel_bg_color, fg="#e0e0ff",
+                                selectcolor="#1b1e30",
+                                activebackground=self.panel_bg_color,
+                                activeforeground="#aaaaff", font=(FONT, 10))
+            c.create_window(20, Y.y, window=cb, anchor="nw")
+            Y.advance(28)
+
+        def color_row(label, var, picker_title):
+            c.create_text(20, Y.y + 11, text=label, fill="#aaaacc",
+                          font=(FONT, 10), anchor="w", width=LABEL_W)
+            sw = CanvasSwatch(c, 20 + LABEL_W, Y.y, 30, 22, bg=var.get())
+            def _pick():
+                col = colorchooser.askcolor(color=var.get(), title=picker_title)
+                if col and col[1]:
+                    var.set(col[1])
+                    sw.config(bg=col[1])
+            CanvasButton(c, 20 + LABEL_W + 40, Y.y, 96, 22, "色を選択...",
+                        command=_pick, bg=self.btn_bg_color, fg=self.btn_fg_color,
+                        font=(FONT, 9))
+            Y.advance(32)
+            return sw
 
         # 翻訳エンジン選択
         sec("🔀 翻訳エンジン / Translation Engine")
         self.v_engine = tk.StringVar(value=self.cfg.get("translate_engine", "deepl"))
-        f_eng = tk.Frame(inner, bg="#12131f")
-        f_eng.pack(fill="x", padx=16, pady=5)
-        tk.Label(f_eng, text="エンジン / Engine", width=26, anchor="w", **lkw).pack(side="left")
-        ttk.Combobox(f_eng, textvariable=self.v_engine,
-                     values=["deepl", "gemini", "claude", "openai"], width=28,
-                     state="readonly").pack(side="left", padx=4)
+        combo("エンジン / Engine", self.v_engine, ["deepl", "gemini", "claude", "openai"])
         note("DeepL: 高精度/月50万字無料  |  Gemini: 無料枠あり/自然な口語\nClaude: 最も自然な会話翻訳  |  OpenAI: GPT-4o-mini/バランス型")
 
         # DeepL
@@ -2237,10 +2433,10 @@ class App:
 
         # 相手の声用モデル
         self.v_model_other = tk.StringVar(
-            value=self.cfg.get("loopback_whisper_model", "small"))
+            value=self.cfg.get("loopback_whisper_model", "base"))
         combo("相手の声 Whisperモデル", self.v_model_other,
               ["tiny", "base", "small", "medium"])
-        note("自分より小さいモデル推奨。mediumを2つ使うとRAM不足で激遅になります")
+        note("自分より小さいモデル推奨。同じモデルにすると自分/相手の認識が排他ロックで順番待ちになり遅くなります\nmediumを2つ使うとRAM不足で激遅になります")
 
         # GPU(CUDA)処理設定
         sec("⚡ 処理デバイス / Compute Device (GPU)")
@@ -2256,14 +2452,12 @@ class App:
         sec("🎨 背景・UIカスタマイズ / Background & UI Customization")
 
         self.v_bgpath = tk.StringVar(value=self.cfg.get("bg_image_path") or "")
-        f_bg = tk.Frame(inner, bg="#12131f")
-        f_bg.pack(fill="x", padx=16, pady=5)
-        tk.Label(f_bg, text="背景画像 / Background image", width=26, anchor="w", **lkw).pack(side="left")
-        self.lbl_bgpath = tk.Label(
-            f_bg,
+        c.create_text(20, Y.y + 11, text="背景画像 / Background image",
+                      fill="#aaaacc", font=(FONT, 10), anchor="w", width=LABEL_W)
+        self.lbl_bgpath = CanvasSwatch(
+            c, 20 + LABEL_W, Y.y, 160, 22, bg="#1b1e30",
             text=(os.path.basename(self.v_bgpath.get()) if self.v_bgpath.get() else "未設定"),
-            width=22, anchor="w", bg="#1b1e30", fg="#e0e0ff", font=("Segoe UI", 9))
-        self.lbl_bgpath.pack(side="left", padx=4)
+            fg="#e0e0ff", font=(FONT, 9))
 
         def _pick_bg_image():
             f = filedialog.askopenfilename(
@@ -2282,101 +2476,80 @@ class App:
             self.cfg["bg_image_path"] = None
             self._apply_bg_image()
 
-        tk.Button(f_bg, text="参照...", command=_pick_bg_image,
-                  bg="#2b2f5c", fg="#e0e0ff", relief="flat", padx=10,
-                  cursor="hand2").pack(side="left", padx=4)
-        tk.Button(f_bg, text="クリア", command=_clear_bg_image,
-                  bg="#3a2030", fg="#ffbbcc", relief="flat", padx=10,
-                  cursor="hand2").pack(side="left", padx=4)
+        CanvasButton(c, 20 + LABEL_W + 168, Y.y, 76, 22, "参照...",
+                    command=_pick_bg_image, bg=self.btn_bg_color, fg=self.btn_fg_color,
+                    font=(FONT, 9))
+        CanvasButton(c, 20 + LABEL_W + 250, Y.y, 76, 22, "クリア",
+                    command=_clear_bg_image, bg="#3a2030", fg="#ffbbcc", font=(FONT, 9))
+        Y.advance(32)
 
-        f_bgop = tk.Frame(inner, bg="#12131f")
-        f_bgop.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_bgop, text="背景の濃さ / Opacity", width=26, anchor="w", **lkw).pack(side="left")
         self.v_bgopacity = tk.DoubleVar(value=self.cfg.get("bg_image_opacity", 0.32))
-        self.lbl_bgopacity = tk.Label(f_bgop, text=f"{self.v_bgopacity.get():.2f}",
-                                       width=5, bg="#12131f", fg="#ff8899",
-                                       font=("Segoe UI", 10, "bold"))
-        self.lbl_bgopacity.pack(side="right")
-        def _upd_bgop(v):
-            self.lbl_bgopacity.config(text=f"{float(v):.2f}")
-            self.cfg["bg_image_opacity"] = float(v)
+        self.lbl_bgopacity = slider_row(
+            "背景の濃さ / Opacity", self.v_bgopacity, 0.05, 0.95, 0.01,
+            "#ff8899", lambda v: f"{v:.2f}")
+
+        self.v_boxtint = tk.DoubleVar(value=self.cfg.get("box_tint_opacity", 0.42))
+        self.lbl_boxtint = slider_row(
+            "会話ボックスの透過率 / Box tint", self.v_boxtint, 0.0, 1.0, 0.01,
+            "#88ddaa", lambda v: f"{v:.2f}")
+
+        def _on_bgop_write(*_a):
+            self.cfg["bg_image_opacity"] = float(self.v_bgopacity.get())
             if self.cfg.get("bg_image_path"):
                 self._on_root_resize()  # 既存のデバウンス機構で背景を再合成
-        tk.Scale(f_bgop, variable=self.v_bgopacity, from_=0.05, to=0.95,
-                 resolution=0.01, orient="horizontal", length=200,
-                 bg="#12131f", fg="#ff8899", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_bgop).pack(side="left", padx=8)
+        self.v_bgopacity.trace_add("write", _on_bgop_write)
 
-        f_boxop = tk.Frame(inner, bg="#12131f")
-        f_boxop.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_boxop, text="会話ボックスの透過率 / Box tint", width=26, anchor="w", **lkw).pack(side="left")
-        self.v_boxtint = tk.DoubleVar(value=self.cfg.get("box_tint_opacity", 0.42))
-        self.lbl_boxtint = tk.Label(f_boxop, text=f"{self.v_boxtint.get():.2f}",
-                                     width=5, bg="#12131f", fg="#88ddaa",
-                                     font=("Segoe UI", 10, "bold"))
-        self.lbl_boxtint.pack(side="right")
-        def _upd_boxtint(v):
-            self.lbl_boxtint.config(text=f"{float(v):.2f}")
-            self.cfg["box_tint_opacity"] = float(v)
+        def _on_boxtint_write(*_a):
+            self.cfg["box_tint_opacity"] = float(self.v_boxtint.get())
             if self.cfg.get("bg_image_path"):
                 self._refresh_log_boxes()
-        tk.Scale(f_boxop, variable=self.v_boxtint, from_=0.0, to=1.0,
-                 resolution=0.01, orient="horizontal", length=200,
-                 bg="#12131f", fg="#88ddaa", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_boxtint).pack(side="left", padx=8)
+        self.v_boxtint.trace_add("write", _on_boxtint_write)
 
-        f_acc = tk.Frame(inner, bg="#12131f")
-        f_acc.pack(fill="x", padx=16, pady=5)
-        tk.Label(f_acc, text="アクセントカラー / Accent color", width=26, anchor="w", **lkw).pack(side="left")
         self.v_accent = tk.StringVar(value=self.cfg.get("accent_color", "#8b7cf6"))
-        self.sw_accent = tk.Label(f_acc, text="  ", width=4, bg=self.v_accent.get(), relief="flat")
-        self.sw_accent.pack(side="left", padx=4)
-
-        def _pick_accent():
-            c = colorchooser.askcolor(color=self.v_accent.get(), title="アクセントカラーを選択")
-            if c and c[1]:
-                self.v_accent.set(c[1])
-                self.sw_accent.config(bg=c[1])
-
-        tk.Button(f_acc, text="色を選択...", command=_pick_accent,
-                  bg="#2b2f5c", fg="#e0e0ff", relief="flat", padx=10,
-                  cursor="hand2").pack(side="left", padx=4)
-
-        f_pan = tk.Frame(inner, bg="#12131f")
-        f_pan.pack(fill="x", padx=16, pady=5)
-        tk.Label(f_pan, text="パネル見出し色 / Panel colors", width=26, anchor="w", **lkw).pack(side="left")
+        self.sw_accent = color_row("アクセントカラー / Accent color", self.v_accent,
+                                    "アクセントカラーを選択")
 
         self.v_othercolor = tk.StringVar(value=self.cfg.get("other_box_color", "#8888ff"))
-        self.sw_other = tk.Label(f_pan, text="相手", width=5,
-                                  bg=self.v_othercolor.get(), fg="#111122", relief="flat")
-        self.sw_other.pack(side="left", padx=(4, 2))
-
-        def _pick_other():
-            c = colorchooser.askcolor(color=self.v_othercolor.get(), title="「相手の声」パネルの色")
-            if c and c[1]:
-                self.v_othercolor.set(c[1])
-                self.sw_other.config(bg=c[1])
-        tk.Button(f_pan, text="変更", command=_pick_other,
-                  bg="#2b2f5c", fg="#e0e0ff", relief="flat", padx=8,
-                  cursor="hand2").pack(side="left", padx=(0, 12))
-
         self.v_mycolor = tk.StringVar(value=self.cfg.get("my_box_color", "#ff8888"))
-        self.sw_my = tk.Label(f_pan, text="自分", width=5,
-                               bg=self.v_mycolor.get(), fg="#111122", relief="flat")
-        self.sw_my.pack(side="left", padx=(4, 2))
-
+        c.create_text(20, Y.y + 11, text="パネル見出し色 / Panel colors",
+                      fill="#aaaacc", font=(FONT, 10), anchor="w", width=LABEL_W)
+        self.sw_other = CanvasSwatch(c, 20 + LABEL_W, Y.y, 40, 22,
+                                     bg=self.v_othercolor.get(), text="相手", fg="#111122")
+        def _pick_other():
+            col = colorchooser.askcolor(color=self.v_othercolor.get(), title="「相手の声」パネルの色")
+            if col and col[1]:
+                self.v_othercolor.set(col[1]); self.sw_other.config(bg=col[1])
+        CanvasButton(c, 20 + LABEL_W + 48, Y.y, 60, 22, "変更", command=_pick_other,
+                    bg=self.btn_bg_color, fg=self.btn_fg_color, font=(FONT, 9))
+        self.sw_my = CanvasSwatch(c, 20 + LABEL_W + 116, Y.y, 40, 22,
+                                  bg=self.v_mycolor.get(), text="自分", fg="#111122")
         def _pick_my():
-            c = colorchooser.askcolor(color=self.v_mycolor.get(), title="「自分の声」パネルの色")
-            if c and c[1]:
-                self.v_mycolor.set(c[1])
-                self.sw_my.config(bg=c[1])
-        tk.Button(f_pan, text="変更", command=_pick_my,
-                  bg="#2b2f5c", fg="#e0e0ff", relief="flat", padx=8,
-                  cursor="hand2").pack(side="left", padx=4)
+            col = colorchooser.askcolor(color=self.v_mycolor.get(), title="「自分の声」パネルの色")
+            if col and col[1]:
+                self.v_mycolor.set(col[1]); self.sw_my.config(bg=col[1])
+        CanvasButton(c, 20 + LABEL_W + 164, Y.y, 60, 22, "変更", command=_pick_my,
+                    bg=self.btn_bg_color, fg=self.btn_fg_color, font=(FONT, 9))
+        Y.advance(32)
 
-        note("お好きな画像を背景に敷いたり、ブランドカラーやパネルごとの見出し色を変更できます（既存の翻訳/GPU設定などには影響しません）\n"
+        # 追加のカスタムカラー（ボタン・タブ・パネル基調色・ログ文字色）と
+        # フォント選択。ここまでは元々「相手/自分パネルの見出し色」と
+        # 「アクセントカラー」しか変更できなかったが、GUIのほぼ全要素の
+        # 色とフォントを変更できるようにしている。
+        self.v_btncolor = tk.StringVar(value=self.cfg.get("btn_bg_color", "#2b2f5c"))
+        color_row("ボタンの色 / Button color", self.v_btncolor, "ボタンの色を選択")
+        self.v_tabcolor = tk.StringVar(value=self.cfg.get("tab_bg_color", "#1b1e30"))
+        color_row("タブの色 / Tab color", self.v_tabcolor, "タブの色を選択")
+        self.v_panelcolor = tk.StringVar(value=self.cfg.get("panel_bg_color", "#12131f"))
+        color_row("パネル基調色 / Panel base color", self.v_panelcolor, "パネル基調色を選択")
+        self.v_logcolor = tk.StringVar(value=self.cfg.get("log_fg_color", "#666688"))
+        color_row("ログ文字色 / Log text color", self.v_logcolor, "ログ文字色を選択")
+
+        self.v_font = tk.StringVar(value=self.cfg.get("ui_font_family", "Segoe UI"))
+        combo("フォント / Font", self.v_font,
+              ["Segoe UI", "Meiryo UI", "Yu Gothic UI", "Consolas", "Arial"])
+
+        note("お好きな画像を背景に敷いたり、ボタン・タブ・パネル・ログなどほぼ全ての配色とフォントを変更できます\n"
+             "（既存の翻訳/GPU設定などには影響しません。色・フォントの変更は次回起動時に反映されます）\n"
              "※背景画像の表示にはPillow（pip install Pillow）が必要です。未導入の場合は自動的にスキップされます\n"
              "※「相手の声」「自分の声」ボックスは実際の写真をそのままキャンバスに描画し、その上に文字を重ねています\n"
              "  （単なる色の近似ではなく、ピクセル単位で写真が透けて見える表示方式です）\n"
@@ -2385,39 +2558,19 @@ class App:
         # リアルタイム翻訳設定
         sec("🔴 リアルタイム翻訳 / Real-time Translation")
         self.v_realtime = tk.BooleanVar(value=self.cfg.get("realtime_enabled", True))
-        f_rt = tk.Frame(inner, bg="#12131f"); f_rt.pack(fill="x", padx=16, pady=4)
-        tk.Checkbutton(
-            f_rt, text="発話中も一定間隔で逐次翻訳する（強制送信ではなくリアルタイム表示）",
-            variable=self.v_realtime,
-            bg="#12131f", fg="#e0e0ff", selectcolor="#1b1e30",
-            activebackground="#12131f", activeforeground="#aaaaff",
-            font=("Segoe UI", 10)).pack(side="left")
+        check_row("発話中も一定間隔で逐次翻訳する（強制送信ではなくリアルタイム表示）",
+                  self.v_realtime)
 
-        f_ri = tk.Frame(inner, bg="#12131f"); f_ri.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_ri, text="途中経過の更新間隔(秒)", width=26, anchor="w", **lkw).pack(side="left")
         self.v_rtinterval = tk.DoubleVar(value=self.cfg.get("realtime_interval", 2.5))
-        self.lbl_rtinterval = tk.Label(f_ri, text=f"{self.v_rtinterval.get():.1f}s",
-                                        width=5, bg="#12131f", fg="#ff8899",
-                                        font=("Segoe UI", 10, "bold"))
-        self.lbl_rtinterval.pack(side="right")
-        def _upd_rt(v):
-            self.lbl_rtinterval.config(text=f"{float(v):.1f}s")
-        tk.Scale(f_ri, variable=self.v_rtinterval, from_=1.0, to=6.0,
-                 resolution=0.5, orient="horizontal", length=200,
-                 bg="#12131f", fg="#ff8899", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_rt).pack(side="left", padx=8)
+        self.lbl_rtinterval = slider_row(
+            "途中経過の更新間隔(秒)", self.v_rtinterval, 1.0, 6.0, 0.5,
+            "#ff8899", lambda v: f"{v:.1f}s")
         note("話している最中もこの間隔ごとに途中経過を翻訳・表示/送信します（20秒などでの強制打ち切りは行いません）\n短くするほど反応は速くなりますが処理負荷が増えます。推奨: 2.0〜3.0秒")
 
         # 会話文脈のクロス参照（自分の声/相手の声を発話時刻でマージ）
         self.v_crossctx = tk.BooleanVar(value=self.cfg.get("cross_context_enabled", False))
-        f_cc = tk.Frame(inner, bg="#12131f"); f_cc.pack(fill="x", padx=16, pady=(8, 4))
-        tk.Checkbutton(
-            f_cc, text="相手の声と自分の声をまとめて会話の文脈として翻訳に使う（AI翻訳エンジンのみ）",
-            variable=self.v_crossctx,
-            bg="#12131f", fg="#e0e0ff", selectcolor="#1b1e30",
-            activebackground="#12131f", activeforeground="#aaaaff",
-            font=("Segoe UI", 10)).pack(side="left")
+        check_row("相手の声と自分の声をまとめて会話の文脈として翻訳に使う（AI翻訳エンジンのみ）",
+                  self.v_crossctx)
         note("ONにすると、発話した時刻をもとに「相手の声」と「自分の声」の直近のやり取りを時系列にまとめてAIに渡し、\n"
              "代名詞や話の流れを踏まえた自然な翻訳にします。DeepLには効果がありません。\n"
              "⚠ 1回の翻訳ごとに送るテキスト量が増えるため、APIのトークン消費（＝料金）が増加します")
@@ -2442,33 +2595,25 @@ class App:
         combo(t("lbl_myfrom", L), self.v_myfrom, lang_vals)
 
         # 翻訳先: 複数選択チェックボックス
-        f_myto_hdr = tk.Frame(inner, bg="#12131f")
-        f_myto_hdr.pack(fill="x", padx=16, pady=(8, 2))
-        tk.Label(f_myto_hdr, text=t("lbl_myto", L), width=26, anchor="w", **lkw).pack(side="left")
+        c.create_text(20, Y.y + 6, text=t("lbl_myto", L), fill="#aaaacc",
+                      font=(FONT, 10), anchor="w", width=LABEL_W)
+        Y.advance(24)
 
-        # 現在選択されている翻訳先リスト
         _current_targets = set(self.cfg.get("my_lang_to_list") or [self.cfg.get("my_lang_to", "EN")])
-
-        # AUTO以外の言語でチェックボックスを生成
         self._myto_vars = {}  # {lang_code: BooleanVar}
         langs_for_cb = [(k, v) for k, v in LANG_NAMES.items() if k != "AUTO"]
-
-        # チェックボックスを3列グリッドで配置
-        cb_frame = tk.Frame(inner, bg="#12131f")
-        cb_frame.pack(fill="x", padx=40, pady=2)
+        col_w = (CONTENT_W - 80) // 3
         for idx, (code, name) in enumerate(langs_for_cb):
             var = tk.BooleanVar(value=(code in _current_targets))
             self._myto_vars[code] = var
-            cb = tk.Checkbutton(
-                cb_frame, text=f"{code} ({name})",
-                variable=var,
-                bg="#12131f", fg="#e0e0ff",
-                selectcolor="#1b1e30",
-                activebackground="#12131f",
-                activeforeground="#aaaaff",
-                font=("Segoe UI", 10),
-            )
-            cb.grid(row=idx // 3, column=idx % 3, sticky="w", padx=6, pady=2)
+            cbw = tk.Checkbutton(
+                c, text=f"{code} ({name})", variable=var,
+                bg=self.panel_bg_color, fg="#e0e0ff", selectcolor="#1b1e30",
+                activebackground=self.panel_bg_color, activeforeground="#aaaaff",
+                font=(FONT, 10))
+            col, row_i = idx % 3, idx // 3
+            c.create_window(40 + col * col_w, Y.y + row_i * 26, window=cbw, anchor="nw")
+        Y.advance(((len(langs_for_cb) - 1) // 3 + 1) * 26 + 4)
         note("※ VRCチャットに「元テキスト\\n翻訳1\\n翻訳2...」の形式で送信（合計144文字まで）")
 
         # デバイス
@@ -2500,57 +2645,25 @@ class App:
         note(t("note_sensitivity", L))
 
         # ループバック（相手の声）専用しきい値
-        f_lb = tk.Frame(inner, bg="#12131f"); f_lb.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_lb, text="相手の声 検出感度", width=26, anchor="w", **lkw).pack(side="left")
         self.v_lbthr = tk.IntVar(value=self.cfg.get("loopback_threshold", 80))
-        self.lbl_lbthr = tk.Label(f_lb, text=str(self.v_lbthr.get()),
-                                   width=5, bg="#12131f", fg="#88ffcc",
-                                   font=("Segoe UI", 10, "bold"))
-        self.lbl_lbthr.pack(side="right")
-        def _upd_lb(v):
-            self.lbl_lbthr.config(text=str(int(float(v))))
-        tk.Scale(f_lb, variable=self.v_lbthr, from_=10, to=500,
-                 resolution=10, orient="horizontal", length=200,
-                 bg="#12131f", fg="#88ffcc", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_lb).pack(side="left", padx=8)
+        self.lbl_lbthr = slider_row(
+            "相手の声 検出感度", self.v_lbthr, 10, 500, 10,
+            "#88ffcc", lambda v: str(int(v)))
         note("相手の声が認識されない場合は下げる（10〜80推奨）\nerror_log.txtの [ループバックRMS] を見て threshold より max が小さければ下げてください")
 
         # Whisper信頼度フィルタ
         sec("🎯 Whisper 信頼度フィルタ / Confidence Filter")
 
-        # logprob スライダー
-        f_lp = tk.Frame(inner, bg="#12131f"); f_lp.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_lp, text="認識信頼度しきい値", width=26, anchor="w", **lkw).pack(side="left")
         self.v_logprob = tk.DoubleVar(value=self.cfg.get("logprob_threshold", -0.5))
-        self.lbl_logprob = tk.Label(f_lp, text=f"{self.v_logprob.get():.1f}",
-                                    width=5, bg="#12131f", fg="#88ccff",
-                                    font=("Segoe UI", 10, "bold"))
-        self.lbl_logprob.pack(side="right")
-        def _upd_lp(v):
-            self.lbl_logprob.config(text=f"{float(v):.1f}")
-        tk.Scale(f_lp, variable=self.v_logprob, from_=-2.0, to=0.0,
-                 resolution=0.1, orient="horizontal", length=200,
-                 bg="#12131f", fg="#88ccff", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_lp).pack(side="left", padx=8)
+        self.lbl_logprob = slider_row(
+            "認識信頼度しきい値", self.v_logprob, -2.0, 0.0, 0.1,
+            "#88ccff", lambda v: f"{v:.1f}")
         note("高い（0に近い）ほど厳しく棄却。低すぎると誤認識が増える\n推奨: -0.5  |  より厳しく: -0.3  |  緩める: -0.8")
 
-        # no_speech スライダー
-        f_ns = tk.Frame(inner, bg="#12131f"); f_ns.pack(fill="x", padx=16, pady=4)
-        tk.Label(f_ns, text="無音判定しきい値", width=26, anchor="w", **lkw).pack(side="left")
         self.v_nsp = tk.DoubleVar(value=self.cfg.get("no_speech_threshold", 0.6))
-        self.lbl_nsp = tk.Label(f_ns, text=f"{self.v_nsp.get():.2f}",
-                                width=5, bg="#12131f", fg="#88ccff",
-                                font=("Segoe UI", 10, "bold"))
-        self.lbl_nsp.pack(side="right")
-        def _upd_ns(v):
-            self.lbl_nsp.config(text=f"{float(v):.2f}")
-        tk.Scale(f_ns, variable=self.v_nsp, from_=0.3, to=0.95,
-                 resolution=0.05, orient="horizontal", length=200,
-                 bg="#12131f", fg="#88ccff", troughcolor="#232540",
-                 highlightthickness=0, showvalue=False,
-                 command=_upd_ns).pack(side="left", padx=8)
+        self.lbl_nsp = slider_row(
+            "無音判定しきい値", self.v_nsp, 0.3, 0.95, 0.05,
+            "#88ccff", lambda v: f"{v:.2f}")
         note("高いほど積極的に無音判定。上げると幻覚テキスト（ご視聴ありがとう等）を抑制\n推奨: 0.60  |  より厳しく: 0.75  |  緩める: 0.40")
 
         # UI言語
@@ -2561,13 +2674,16 @@ class App:
         combo(t("lbl_uilang", L), self.v_uilang, ui_lang_vals)
         note(t("note_uilang", L))
 
-        tk.Button(inner, text=t("btn_save", L),
-                  font=("Segoe UI", 11, "bold"),
-                  bg="#1a5080", fg="white", activebackground="#2277bb",
-                  relief="flat", padx=20, pady=8, cursor="hand2",
-                  command=self._save).pack(pady=16)
-
+        Y.advance(10)
+        CanvasButton(c, CONTENT_W / 2 - 90, Y.y, 180, 40, t("btn_save", L),
+                    command=self._save, bg="#1a5080", fg="white", hover_bg="#2277bb",
+                    font=(FONT, 11, "bold"))
+        Y.advance(40 + 16)
         note("※ 設定は変更するたびに自動保存されます / Settings are auto-saved on every change")
+        Y.advance(20)
+
+        c.configure(scrollregion=(0, 0, CONTENT_W, Y.y))
+        c.bg_height = Y.y
 
         # すべての設定変数を作成し終えた後に自動保存を配線する
         self._wire_autosave()
@@ -2619,6 +2735,11 @@ class App:
         self.cfg["accent_color"] = self.v_accent.get().strip() or "#8b7cf6"
         self.cfg["other_box_color"] = self.v_othercolor.get().strip() or "#8888ff"
         self.cfg["my_box_color"] = self.v_mycolor.get().strip() or "#ff8888"
+        self.cfg["btn_bg_color"] = self.v_btncolor.get().strip() or "#2b2f5c"
+        self.cfg["tab_bg_color"] = self.v_tabcolor.get().strip() or "#1b1e30"
+        self.cfg["panel_bg_color"] = self.v_panelcolor.get().strip() or "#12131f"
+        self.cfg["log_fg_color"] = self.v_logcolor.get().strip() or "#666688"
+        self.cfg["ui_font_family"] = self.v_font.get().strip() or "Segoe UI"
         self.cfg["target_lang"] = code(self.v_target.get())
         self.cfg["other_lang_from"] = code(self.v_otherfrom.get())
         self.cfg["my_lang_from"] = code(self.v_myfrom.get())
