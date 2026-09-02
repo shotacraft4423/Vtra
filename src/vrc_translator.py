@@ -1098,6 +1098,11 @@ class Recorder:
         # 安全弁: 極端に長い発話でメモリが肥大しないよう上限を設ける（強制打ち切りではなく確定送信）
         MAX_SAFETY_SEC = 25
         max_frames = int(MAX_SAFETY_SEC * rate / chunk)
+        # 途中経過はセグメント全体ではなく直近だけをWhisperに渡す。
+        # 全体を渡すと発話が長引くほど1回あたりの推論コストが増え続け、
+        # 「聞き取りがどんどん遅くなる」原因になるため一定コストに抑える。
+        INTERIM_WINDOW_SEC = 6.0
+        interim_window_frames = max(1, int(INTERIM_WINDOW_SEC * rate / chunk))
 
         while not self._stop.is_set():
             try:
@@ -1119,8 +1124,9 @@ class Recorder:
                 if self.realtime_enabled and interim_since >= need_interim and len(frames) >= need_min:
                     interim_since = 0
                     try:
-                        audio = frames_to_float32(frames, rate, channels=1)
-                        self.callback(audio, False)  # is_final=False（途中経過）
+                        tail = frames[-interim_window_frames:]
+                        audio = frames_to_float32(tail, rate, channels=1)
+                        self.callback(audio, False)  # is_final=False（途中経過・直近のみ）
                     except Exception as e:
                         write_log(f"audio変換エラー(途中経過): {e}")
 
@@ -1316,6 +1322,11 @@ class LoopbackRecorder:
         # 安全弁: 極端に長い発話でメモリが肥大しないよう上限を設ける（強制打ち切りではなく確定送信）
         MAX_SAFETY_SEC = 25
         max_chunks  = int(MAX_SAFETY_SEC / CHUNK_SEC)
+        # 途中経過はセグメント全体ではなく直近だけをWhisperに渡す。
+        # 全体を渡すと発話が長引くほど1回あたりの推論コストが増え続け、
+        # 「聞き取りがどんどん遅くなる」原因になるため一定コストに抑える。
+        INTERIM_WINDOW_SEC = 6.0
+        interim_window_chunks = max(1, int(INTERIM_WINDOW_SEC / CHUNK_SEC))
 
         # 強制送信ではなく、話している最中に一定間隔で途中経過をリアルタイム翻訳する
         need_interim = max(1, int(self.realtime_interval / CHUNK_SEC))
@@ -1389,8 +1400,9 @@ class LoopbackRecorder:
                 if self.realtime_enabled and interim_since >= need_interim and len(seg_chunks) >= need_min:
                     interim_since = 0
                     try:
-                        audio = frames_to_float32(seg_chunks, rate)
-                        self.callback(audio, False)  # is_final=False（途中経過）
+                        tail = seg_chunks[-interim_window_chunks:]
+                        audio = frames_to_float32(tail, rate)
+                        self.callback(audio, False)  # is_final=False（途中経過・直近のみ）
                     except Exception as e:
                         write_log(f"ループバックaudio変換エラー(途中経過): {e}")
 
